@@ -99,6 +99,16 @@ step()  { printf '\n\033[1m%s\033[0m\n' "$1"; }
 die()   { printf 'lobsters-cli: %s\n' "$1" >&2; exit 1; }
 # act: in --check mode only report; otherwise say it and return 0 so the caller does it.
 act()   { if [ $MODE = check ]; then need "$1"; return 1; fi; doing "$1"; return 0; }
+# with_timeout SECS CMD...: CMD, killed after SECS; exit 142 means it ran out. macOS has no
+# timeout(1), and perl is on every machine: it forks the command in its own process group, and on
+# the alarm (or Ctrl-C) ends that group and exits itself, so the shell never reports a signal death
+# and no grandchild keeps a pipe open.
+with_timeout() {
+  perl -e '$t = shift; $p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV or exit 127 }
+    $SIG{ALRM} = sub { kill "TERM", -$p; select undef, undef, undef, 0.5; kill "KILL", -$p; exit 142 };
+    $SIG{INT} = $SIG{TERM} = sub { kill "TERM", -$p; exit 130 };
+    alarm $t; waitpid $p, 0; exit(($? & 127) ? 128 + ($? & 127) : $? >> 8)' "$@"
+}
 write_through() { local tmp; tmp="$(mktemp)"; cat > "$tmp" && cat "$tmp" > "$1"; rm -f "$tmp"; }
 # menu_pick DEFAULT OPTION...: a cursor menu on the terminal (arrows or j/k, a digit, Enter).
 # Sets MENU_PICK to the 1-based choice. Without a terminal it is the default, unasked.
@@ -524,6 +534,56 @@ setup_model() {
   fi
 }
 
+# ---- can the 1Password CLI reach the app? ---------------------------------------------
+# When op cannot see the desktop app it asks "Do you want to add an account manually now?" on
+# /dev/tty, so no redirect stops it and setup used to wait there forever (Tara's Mac, 7 Dec).
+# `op account list` asks the app for its accounts without prompting, so it goes first; the
+# commands that can prompt run only once an account is visible, and under a timeout. One probe
+# per run: OP_STATE caches it, OP_WHY says what to do when it failed.
+OP_STATE=""; OP_WHY=""
+# On a Mac the app talks only to 1Password's own signed op (the Homebrew cask or the pkg).
+op_signed() { [ $OS != mac ] || codesign -dv "$1" 2>&1 | grep -q 'TeamIdentifier=2BUA8C4S2C'; }
+op_check() {
+  [ -n "$OP_STATE" ] && return "$OP_STATE"
+  local bin n err real
+  bin="$(command -v op 2>/dev/null)" || bin=""
+  # No op, or a build the app ignores: install the cask; a stray one that hides it is named so it can go.
+  if [ $OS = mac ] && { [ -z "$bin" ] || ! op_signed "$bin"; } && command -v brew >/dev/null; then
+    real="$(brew --prefix)/bin/op"
+    if [ ! -x "$real" ] && act "install 1Password's CLI (brew install --cask 1password-cli)"; then
+      brew install --cask 1password-cli >/dev/null 2>&1; hash -r; bin="$(command -v op 2>/dev/null)" || bin=""
+    fi
+    if [ -n "$bin" ] && [ -x "$real" ] && ! [ "$bin" -ef "$real" ]; then
+      OP_WHY="op at $bin is not 1Password's build, so the app ignores it, and it hides the real one at $real. Remove it (rm $bin, or uninstall what put it there), then run lobsters-cli setup again"
+      OP_STATE=1; return 1
+    fi
+  fi
+  if [ -z "$bin" ]; then
+    OP_WHY="the 1Password CLI (op) is not installed: $([ $OS = mac ] && echo 'brew install --cask 1password-cli' || echo 'install 1password-cli with your package manager'), then run lobsters-cli setup again"
+    OP_STATE=1; return 1
+  fi
+  n="$(with_timeout 20 op account list --format json 2>/dev/null | jq -r 'length' 2>/dev/null)"
+  if [ "${n:-0}" = 0 ]; then OP_WHY="$(op_why_no_accounts "$bin")"; OP_STATE=1; return 1; fi
+  # The app may now show its "allow access" or unlock dialog: approving it is enough.
+  if err="$(with_timeout 90 op vault list </dev/null 2>&1 >/dev/null)"; then OP_STATE=0; return 0; fi
+  err="$(echo "$err" | sed 's/^\[ERROR\] [0-9/: ]*//' | head -1)"
+  OP_WHY="1Password said: ${err:-no answer}. Approve its prompt if one appeared, or unlock it, then run lobsters-cli setup again"
+  OP_STATE=1; return 1
+}
+# Why op sees no account: the app, its CLI integration, the op build, in that order.
+op_why_no_accounts() {
+  local app settings on
+  case $OS in
+    mac)   app=1Password; settings="$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/Library/Application Support/1Password/Data/settings/settings.json" ;;
+    linux) app=1password; settings="$HOME/.config/1Password/settings/settings.json" ;;
+  esac
+  if ! pgrep -x "$app" >/dev/null 2>&1; then echo "the 1Password app is not running. Open it, unlock it, then run lobsters-cli setup again"; return; fi
+  on="$(jq -r '."developers.cliSharedLockState.enabled" // false' "$settings" 2>/dev/null)"
+  if [ "$on" != true ]; then echo "op cannot see the 1Password app: in 1Password, Settings → Developer, turn on \"Integrate with 1Password CLI\", then run lobsters-cli setup again"; return; fi
+  if ! op_signed "$1"; then echo "op at $1 is not 1Password's build, so the app ignores it: brew install --cask 1password-cli, remove $1, then run lobsters-cli setup again"; return; fi
+  echo "op cannot see the 1Password app, though it is running, the CLI integration is on and op is 1Password's own build. Quit 1Password (1Password menu → Quit 1Password), open it again, unlock it, and run lobsters-cli setup from Terminal, not from inside another app"
+}
+
 setup_mcp() {
   step "4. MCP servers (keys from your 1Password item claude-code-mcp)"
   local src="$SHARE/mcp-servers.json" ours hash current op_ok name raw have cmd want field found
@@ -537,7 +597,7 @@ setup_mcp() {
   [ -f "$src" ] || die "$src is missing; run lobsters-cli upgrade"
   hash="$(sha256 < "$src" | cut -c1-40)"
   current="$(jq '.mcpServers // {}' "$CONFIG" 2>/dev/null || echo '{}')"
-  op_ok=""; op_err=""
+  op_ok=""
   for name in $(jq -r 'keys[]' "$src"); do
     raw="$(jq -c --arg n "$name" '.[$n]' "$src")"
     have="$(echo "$current" | jq -cS --arg n "$name" '.[$n] // empty')"
@@ -551,16 +611,14 @@ setup_mcp() {
       else note "$name: skipped, $cmd is not on this machine"; continue; fi
     fi
     if echo "$raw" | grep -q 'op://'; then
-      # One probe per run. 1Password may show an "allow CLI access" dialog here: approving it is enough.
       if [ -z "$op_ok" ]; then
-        if [ $HUB = 1 ] && ! op whoami </dev/null >/dev/null 2>&1; then op_ok=hub
-        elif op_err="$(op vault list </dev/null 2>&1 >/dev/null)"; then op_ok=1
-        else op_ok=0; op_err="$(echo "$op_err" | sed 's/^\[ERROR\] [0-9/: ]*//' | head -1)"; fi
+        if [ $HUB = 1 ] && ! with_timeout 20 op whoami </dev/null >/dev/null 2>&1; then op_ok=hub
+        elif op_check; then op_ok=1; else op_ok=0; fi
       fi
       if [ "$op_ok" = hub ]; then note "$name: skipped on the hub (no 1Password app here; op signin as yourself, then setup again, adds it)"; continue; fi
-      if [ "$op_ok" = 0 ]; then need "$name not added. 1Password said: ${op_err:-no answer}. Approve its prompt if one appeared, or unlock it, or turn on Settings → Developer → Integrate with 1Password CLI; then run lobsters-cli setup again"; failed=1; continue; fi
+      if [ "$op_ok" = 0 ]; then need "$name not added: $OP_WHY"; failed=1; continue; fi
       field="$(echo "$raw" | grep -o 'op://[^ }"]*' | head -1)"
-      if ! want="$(echo "$raw" | op inject 2>/tmp/lobsters-cli-op.$$)"; then
+      if ! want="$(echo "$raw" | with_timeout 60 op inject 2>/tmp/lobsters-cli-op.$$)"; then
         op_err="$(sed 's/^\[ERROR\] [0-9/: ]*//' /tmp/lobsters-cli-op.$$ | head -1)"; rm -f /tmp/lobsters-cli-op.$$
         if [ "$name" = "$REQUIRED_MCP" ]; then need "$name is required but 1Password has no value at $field (${op_err:-unknown error}). Create the item (see README), then run lobsters-cli setup again"
         else note "$name: skipped, no value at $field"; fi
@@ -740,7 +798,8 @@ setup_token() {
     note "no secret-tool, so no token can be stored (Ubuntu: sudo apt install libsecret-tools; Omarchy has it)"; return
   fi
   # The shared token, through the desktop app (unlocked, with access to the Engineering vault).
-  shared="$(op item get "$TOKEN_ITEM" --vault "$TOKEN_VAULT" --fields label=credential --reveal </dev/null 2>/dev/null)" || shared=""
+  shared=""
+  if op_check; then shared="$(with_timeout 60 op item get "$TOKEN_ITEM" --vault "$TOKEN_VAULT" --fields label=credential --reveal </dev/null 2>/dev/null)" || shared=""; fi
   case "$shared" in ops_*) ;; *) shared="" ;; esac
   if [ -n "$shared" ]; then
     want="$(printf '%s' "$shared" | sha256 | cut -c1-16)"
@@ -757,8 +816,8 @@ setup_token() {
     unset shared; return
   fi
   unset shared
-  if token_present; then ok "token in the keychain (not compared with $TOKEN_REF: 1Password locked, or no Engineering vault access)"; return; fi
-  note "no token in the keychain, and $TOKEN_REF is not readable (1Password locked, or no Engineering vault access). Only engineers running dev servers need one: unlock 1Password and run lobsters-cli token sync"
+  if token_present; then ok "token in the keychain (not compared with $TOKEN_REF: ${OP_WHY:-1Password locked, or no Engineering vault access})"; return; fi
+  note "no token in the keychain, and $TOKEN_REF is not readable: ${OP_WHY:-1Password locked, or no Engineering vault access. Only engineers running dev servers need one: unlock 1Password and run lobsters-cli token sync}"
 }
 
 # Every dev Environment the 1Password app can list, "id<TAB>name" per line, through the app's MCP
@@ -768,7 +827,7 @@ mcp_dev_environments() {
   local bin
   bin="$(command -v 1password-mcp 2>/dev/null)" || bin="/Applications/1Password.app/Contents/MacOS/1password-mcp"
   [ -x "$bin" ] && command -v python3 >/dev/null || return 1
-  timeout 45 python3 -I - "$bin" <<'PY' 2>/dev/null
+  with_timeout 45 python3 -I - "$bin" <<'PY' 2>/dev/null
 import json, subprocess, sys
 p = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 n = 0
@@ -855,7 +914,7 @@ ts_cli() {
 setup_tailnet() {
   step "7. Tailscale (the company tailnet: the hub and the office)"
   [ $HUB = 1 ] && { ok "this is the hub"; return; }
-  local ts st state login me host entry="$HOME/.ssh/config"
+  local ts st rc state login me host entry="$HOME/.ssh/config"
   if [ $OS = mac ] && [ ! -d /Applications/Tailscale.app ] && command -v brew >/dev/null && brew list --cask tailscale >/dev/null 2>&1; then
     if act "replace Homebrew's CLI-only tailscale cask with the Tailscale app (tailscale-app)"; then
       brew uninstall --cask tailscale >/dev/null 2>&1 || need "could not remove the tailscale cask: brew uninstall --cask tailscale"
@@ -873,7 +932,10 @@ setup_tailnet() {
     else return; fi
   fi
   [ $OS = mac ] && ! pgrep -xq Tailscale && [ $MODE != check ] && open -a Tailscale 2>/dev/null && sleep 2
-  st="$("$ts" status --json 2>/dev/null)" || st=""
+  # A just-installed Tailscale app answers nothing until its VPN configuration is allowed, so no open wait.
+  st="$(with_timeout 15 "$ts" status --json 2>/dev/null)"; rc=$?
+  if [ $rc = 142 ]; then need "the Tailscale app is not answering. Click its menu-bar icon: a first run asks you to allow the VPN configuration; then sign in with your @$TAILNET_DOMAIN Google account and run setup again"; return; fi
+  [ $rc = 0 ] || st=""
   state="$(echo "$st" | jq -r '.BackendState // "Stopped"' 2>/dev/null)"
   login="$(echo "$st" | jq -r '.User[(.Self.UserID|tostring)].LoginName // .Self.UserProfile.LoginName // empty' 2>/dev/null)"
   case "$state" in
@@ -886,9 +948,9 @@ setup_tailnet() {
     NeedsMachineAuth) need "this device is waiting for an admin to approve it on the tailnet (ask Nemo or Duncan); then run setup again"; return ;;
     NeedsLogin|NoState|Stopped|"")
       if act "sign in to the company tailnet (a browser opens: Google, your @$TAILNET_DOMAIN account)"; then
-        if [ $OS = mac ]; then open -a Tailscale 2>/dev/null; need "sign in from the Tailscale menu-bar icon with your @$TAILNET_DOMAIN Google account, then run setup again"
+        if [ $OS = mac ]; then open -a Tailscale 2>/dev/null; need "click the Tailscale menu-bar icon: allow the VPN configuration if macOS asks, sign in with your @$TAILNET_DOMAIN Google account, then run setup again"
         else sudo "$ts" up --accept-routes 2>&1 | sed 's/^/    /'; fi
-        st="$("$ts" status --json 2>/dev/null)"; state="$(echo "$st" | jq -r '.BackendState // ""')"
+        st="$(with_timeout 15 "$ts" status --json 2>/dev/null)" || st=""; state="$(echo "$st" | jq -r '.BackendState // ""')"
         [ "$state" = Running ] && ok "on the tailnet" || { [ "$state" = NeedsMachineAuth ] && need "signed in; the device is waiting for an admin to approve it. Then run setup again"; return; }
       else return; fi ;;
     *) need "Tailscale is $state; $ts status says more"; return ;;

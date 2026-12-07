@@ -8,7 +8,10 @@ version and the one it is about to install, read from the signed tarball.
 
 ## Unreleased
 
-## 0.7.0 (2026-11-03)
+- `setup` no longer hangs when the 1Password CLI cannot see the 1Password app. It used to sit on op's "Do you want to add an account manually now?" question. Now it checks first, says why op cannot see the app (not running, the CLI integration is off, or `op` is not 1Password's own build, which on a Mac it installs for you), tells you what to do, and moves on. Every other call to `op` runs under a timeout.
+- `setup` no longer hangs on a freshly installed Tailscale app, which answers nothing until you allow its VPN configuration. It now says so and what to do.
+
+## 0.7.0 (2026-12-07)
 
 - Sync the team rules whenever you like, not only at a session start: `lobsters-cli sync` pulls them, relinks skills and agents and refreshes the status. The 🦞 menu on a Mac has a "Sync rules now" item, and on Omarchy a click on the Waybar module does the same (right-click now opens the upgrade; update the module config from `share/waybar/README.md`). The result arrives as a desktop notification.
 
