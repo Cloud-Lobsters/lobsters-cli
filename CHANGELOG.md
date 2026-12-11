@@ -8,6 +8,8 @@ version and the one it is about to install, read from the signed tarball.
 
 ## Unreleased
 
+- `token sync` on a Mac no longer says "the token was not stored; run setup again" after it has stored the token, and no longer re-stores a token that is already the shared one. The check compared the vault token with the Keychain's copy plus a trailing newline, so on a Mac it never matched.
+
 ## 0.7.1 (2026-12-07)
 
 - `setup` no longer hangs when the 1Password CLI cannot see the 1Password app. It used to sit on op's "Do you want to add an account manually now?" question. Now it checks first, says why op cannot see the app (not running, the CLI integration is off, or `op` is not 1Password's own build, which on a Mac it installs for you), tells you what to do, and moves on. Every other call to `op` runs under a timeout.
