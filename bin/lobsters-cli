@@ -775,7 +775,9 @@ token_store() {
     linux) secret-tool store --label="$1" service "$TOKEN_SERVICE" ;;
   esac
 }
-token_fp() { token_read | sha256 | cut -c1-16; }
+# Fingerprint without the trailing newline `security -w` prints, so it matches the vault token,
+# which is hashed with printf '%s'. With it, every Mac sync re-stored and said "not stored".
+token_fp() { printf '%s' "$(token_read)" | sha256 | cut -c1-16; }
 token_remove_hint() { [ $HUB = 1 ] && { echo "rm $(tilde "$TOKEN_FILE")"; return; }; [ $OS = mac ] && echo "security delete-generic-password -s $TOKEN_SERVICE" || echo "secret-tool clear service $TOKEN_SERVICE"; }
 # setup_token [force]: the shared token into the keychain, from the vault only. `force` replaces
 # a token that is not the shared one. Never prompts: not everyone with lobsters-cli runs dev
